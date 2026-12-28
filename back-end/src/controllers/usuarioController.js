@@ -56,8 +56,8 @@ export const criarUsuario = async (req, res) => {
         't.i.': 'T.I',
         'financeiro': 'Financeiro',
         'comercial': 'Comercial',
-        'compras': 'Compra', // Atenção se é "Compra" ou "Compras" no seu banco
-        'compra': 'Compra',
+        'compras': 'Compras',
+        'compra': 'Compras',
         'contas a pagar': 'Contas a Pagar',
         'contas a receber': 'Contas a Receber',
         'rh': 'RH'
@@ -89,10 +89,42 @@ export const criarUsuario = async (req, res) => {
   }
 };
 
+const mapearAreaPorPerfil = (perfilAcesso) => {
+  if (!perfilAcesso || perfilAcesso === 'supervisor' || perfilAcesso === 'atendente') return null;
+  const mapaDeAreas = {
+    'logistica': 'Logistica',
+    'logística': 'Logistica',
+    'ti': 'T.I',
+    't.i': 'T.I',
+    't.i.': 'T.I',
+    'comercial': 'Comercial',
+    'compras': 'Compras',
+    'compra': 'Compras',
+    'contas a pagar': 'Contas a Pagar',
+    'contas a receber': 'Contas a Receber'
+  };
+  const termoBusca = perfilAcesso.toLowerCase().trim();
+  return mapaDeAreas[termoBusca] || (perfilAcesso.charAt(0).toUpperCase() + perfilAcesso.slice(1));
+};
+
 export const listarUsuarios = async (req, res) => {
   try {
-    const usuarios = await Usuario.find().select("-senha");
-    res.json(usuarios);
+    const [usuarios, todasAreas] = await Promise.all([
+      Usuario.find().select("-senha").sort({ nomeCompleto: 1 }),
+      Area.find()
+    ]);
+
+    const areasMap = new Map();
+    for (const a of todasAreas) {
+      areasMap.set(String(a.usuarioId), a.areas || []);
+    }
+
+    const resultado = usuarios.map(u => ({
+      ...u.toObject(),
+      areas: areasMap.get(String(u._id)) || []
+    }));
+
+    res.json(resultado);
   } catch (error) {
     res.status(500).json({ message: "Erro ao listar usuários", error });
   }
@@ -125,12 +157,21 @@ export const atualizarUsuario = async (req, res) => {
       return res.status(403).json({ message: "Acesso negado. Apenas supervisores podem editar outros usuários." });
     }
 
-    const { nomeCompleto, email, perfilAcesso, fotoPerfil, avatar } = req.body;
+    const { nomeCompleto, email, perfilAcesso, fotoPerfil, avatar, areas } = req.body;
 
     const updateData = {};
-    if (nomeCompleto !== undefined) updateData.nomeCompleto = nomeCompleto;
-    if (email !== undefined) updateData.email = email;
-    if (perfilAcesso !== undefined) updateData.perfilAcesso = perfilAcesso;
+    if (nomeCompleto !== undefined && nomeCompleto.trim()) updateData.nomeCompleto = nomeCompleto.trim();
+    if (email !== undefined && email.trim()) {
+      const existeOutro = await Usuario.findOne({ email: email.trim(), _id: { $ne: req.params.id } });
+      if (existeOutro) {
+        return res.status(400).json({ message: "Este e-mail já está em uso por outro usuário." });
+      }
+      updateData.email = email.trim();
+    }
+    // Apenas supervisores podem alterar o perfil de acesso (previne escalação de privilégio)
+    if (perfilAcesso !== undefined && req.usuario.perfilAcesso === 'supervisor') {
+      updateData.perfilAcesso = perfilAcesso;
+    }
 
     const foto = req.file ? getFileInfo(req.file).url : (fotoPerfil !== undefined || avatar !== undefined ? limparCaminho(fotoPerfil || avatar) : undefined);
     if (foto !== undefined) {
@@ -144,7 +185,39 @@ export const atualizarUsuario = async (req, res) => {
     ).select("-senha");
 
     if (!usuario) return res.status(404).json({ message: "Usuário não encontrado." });
-    res.json({ message: "Usuário atualizado com sucesso", usuario });
+
+    // Sincroniza área vinculada se supervisor alterou o perfil ou áreas
+    let areasFinais = [];
+    if (req.usuario.perfilAcesso === 'supervisor') {
+      if (Array.isArray(areas)) {
+        areasFinais = areas;
+        await Area.findOneAndUpdate(
+          { usuarioId: usuario._id },
+          { usuarioId: usuario._id, areas: areasFinais },
+          { upsert: true, new: true }
+        );
+      } else if (perfilAcesso !== undefined) {
+        const areaMapeada = mapearAreaPorPerfil(perfilAcesso);
+        if (areaMapeada) {
+          await Area.findOneAndUpdate(
+            { usuarioId: usuario._id },
+            { usuarioId: usuario._id, areas: [areaMapeada] },
+            { upsert: true, new: true }
+          );
+          areasFinais = [areaMapeada];
+        } else {
+          await Area.findOneAndDelete({ usuarioId: usuario._id });
+        }
+      }
+    } else {
+      const areaDoc = await Area.findOne({ usuarioId: usuario._id });
+      areasFinais = areaDoc?.areas || [];
+    }
+
+    res.json({
+      message: "Usuário atualizado com sucesso",
+      usuario: { ...usuario.toObject(), areas: areasFinais }
+    });
   } catch (error) {
     res.status(500).json({ message: "Erro ao atualizar usuário", error });
   }
@@ -303,6 +376,32 @@ export const logout = async (req, res) => {
   }
 };
 
+export const redefinirSenhaUsuario = async (req, res) => {
+  try {
+    if (req.usuario?.perfilAcesso !== 'supervisor') {
+      return res.status(403).json({ message: "Acesso negado. Apenas supervisores podem redefinir senhas." });
+    }
+    const { novaSenha } = req.body;
+    if (!novaSenha || novaSenha.trim().length < 6) {
+      return res.status(400).json({ message: "A nova senha deve ter no mínimo 6 caracteres." });
+    }
+
+    const hash = await bcrypt.hash(novaSenha.trim(), 10);
+    const usuario = await Usuario.findByIdAndUpdate(
+      req.params.id,
+      { senha: hash },
+      { new: true }
+    ).select("-senha");
+
+    if (!usuario) return res.status(404).json({ message: "Usuário não encontrado." });
+
+    res.json({ message: `Senha de ${usuario.nomeCompleto} redefinida com sucesso!` });
+  } catch (error) {
+    console.error("Erro ao redefinir senha:", error);
+    res.status(500).json({ message: "Erro ao redefinir senha", error });
+  }
+};
+
 export const uploadFotoPerfil = async (req, res) => {
   try {
     const { id } = req.params;
@@ -310,6 +409,11 @@ export const uploadFotoPerfil = async (req, res) => {
 
     if (!targetId) {
       return res.status(400).json({ message: "ID do usuário não fornecido." });
+    }
+
+    // Segurança: apenas o próprio usuário ou um supervisor pode alterar a foto de perfil
+    if (req.usuario?.perfilAcesso !== 'supervisor' && req.usuario?.id?.toString() !== targetId.toString()) {
+      return res.status(403).json({ message: "Acesso negado. Você só pode alterar sua própria foto de perfil." });
     }
 
     let foto = "";

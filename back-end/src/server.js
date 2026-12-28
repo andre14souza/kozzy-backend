@@ -72,10 +72,14 @@ io.on('connection', (socket) => {
 
   // Permite que o cliente entre em salas por userId (para notificações pessoais e chat direto)
   socket.on('join:user', (userId) => {
-    if (userId) {
-      socket.join(`user:${userId}`);
-      console.log(`[Socket.io] Socket ${socket.id} entrou na sala user:${userId}`);
+    if (!userId) return;
+    // Se autenticado via JWT, garante que o usuário só entre na própria sala pessoal
+    if (socket.usuario?.id && socket.usuario.id.toString() !== userId.toString()) {
+      console.warn(`[Socket.io] Tentativa bloqueada de entrar em sala alheia user:${userId}`);
+      return;
     }
+    socket.join(`user:${userId}`);
+    console.log(`[Socket.io] Socket ${socket.id} entrou na sala user:${userId}`);
   });
 
   // Permite que o cliente entre na sala do canal geral do chat
@@ -84,10 +88,25 @@ io.on('connection', (socket) => {
     console.log(`[Socket.io] Socket ${socket.id} entrou na sala chat:geral`);
   });
 
+  // Permite entrar e sair de salas de grupos do chat
+  socket.on('join:grupo', (grupoId) => {
+    if (grupoId) {
+      socket.join(`chat:grupo:${grupoId}`);
+    }
+  });
+
+  socket.on('leave:grupo', (grupoId) => {
+    if (grupoId) {
+      socket.leave(`chat:grupo:${grupoId}`);
+    }
+  });
+
   // Indicador de digitação
   socket.on('chat:digitando', (dados) => {
     if (dados?.tipoCanal === 'geral') {
       socket.to('chat:geral').emit('chat:digitando', dados);
+    } else if (dados?.tipoCanal === 'grupo' && dados?.grupoId) {
+      socket.to(`chat:grupo:${dados.grupoId}`).emit('chat:digitando', dados);
     } else if (dados?.destinatarioId) {
       socket.to(`user:${dados.destinatarioId}`).emit('chat:digitando', dados);
     }
@@ -96,6 +115,8 @@ io.on('connection', (socket) => {
   socket.on('chat:parou_digitar', (dados) => {
     if (dados?.tipoCanal === 'geral') {
       socket.to('chat:geral').emit('chat:parou_digitar', dados);
+    } else if (dados?.tipoCanal === 'grupo' && dados?.grupoId) {
+      socket.to(`chat:grupo:${dados.grupoId}`).emit('chat:parou_digitar', dados);
     } else if (dados?.destinatarioId) {
       socket.to(`user:${dados.destinatarioId}`).emit('chat:parou_digitar', dados);
     }

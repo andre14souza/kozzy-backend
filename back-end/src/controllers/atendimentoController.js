@@ -1,18 +1,64 @@
 import mongoose from "mongoose";
 import Atendimento from "../models/Atendimento.js";
 import Area from "../models/Area.js";
+import { Usuario } from "../models/Usuario.js";
 import { emitToAll, emitToRoom } from "../socketManager.js";
 import { getFileInfo } from "../middleware/upload.js";
 
-const calcularDataLimite = (prioridade) => {
+const normalizarPrioridade = (prioridade) => {
+  if (!prioridade || typeof prioridade !== 'string') return 'Média Prioridade';
+  const p = prioridade.trim();
+  if (/^baixa/i.test(p)) return 'Baixa Prioridade';
+  if (/^m[ée]dia/i.test(p)) return 'Média Prioridade';
+  if (/^alta/i.test(p)) return 'Alta Prioridade';
+  if (/urgente/i.test(p)) return 'Urgente';
+  return p;
+};
+
+const normalizarArea = (area) => {
+  if (!area || typeof area !== 'string') return area;
+  const mapa = {
+    'logistica': 'Logistica',
+    'logística': 'Logistica',
+    'ti': 'T.I',
+    't.i': 'T.I',
+    't.i.': 'T.I',
+    'comercial': 'Comercial',
+    'compras': 'Compras',
+    'compra': 'Compras',
+    'contas a pagar': 'Contas a Pagar',
+    'contas a receber': 'Contas a Receber'
+  };
+  return mapa[area.toLowerCase().trim()] || area.trim();
+};
+
+const filtrarComentariosPrivados = (obj, usuario) => {
+  if (!obj || !Array.isArray(obj.comentarios)) return [];
+  const ehSupervisor = usuario?.perfilAcesso === 'supervisor';
+  const atendenteId = obj.atendente
+    ? (obj.atendente._id ? obj.atendente._id.toString() : obj.atendente.toString())
+    : null;
+  const ehAtendente = atendenteId && usuario?.id && atendenteId === usuario.id.toString();
+  return obj.comentarios
+    .filter(c => !c.isPrivado || ehSupervisor || ehAtendente)
+    .map(c => {
+      if (!c.usuario) c.usuario = { nomeCompleto: 'Usuário Removido' };
+      if (c.anexo) c.anexo = limparCaminhoAnexo(c.anexo);
+      return c;
+    });
+};
+
+const calcularDataLimite = (prioridade, dataBase = new Date()) => {
+  const normalizada = normalizarPrioridade(prioridade);
   const horas = {
     'Urgente': 4,
     'Alta Prioridade': 24,
     'Média Prioridade': 48,
     'Baixa Prioridade': 72
   };
-  const horasAdicionais = horas[prioridade] || 48;
-  const dataLimite = new Date();
+  const horasAdicionais = horas[normalizada] || 48;
+  const base = dataBase instanceof Date && !isNaN(dataBase.getTime()) ? dataBase : new Date(dataBase);
+  const dataLimite = new Date(isNaN(base.getTime()) ? Date.now() : base.getTime());
   dataLimite.setHours(dataLimite.getHours() + horasAdicionais);
   return dataLimite;
 };
@@ -88,7 +134,8 @@ export const criarAtendimento = async (req, res) => {
         dadosParaSalvar.atendente = req.usuario.id;
     }
 
-    dadosParaSalvar.dataLimite = calcularDataLimite(dadosParaSalvar.nivelPrioridade || 'Média Prioridade');
+    dadosParaSalvar.nivelPrioridade = normalizarPrioridade(dadosParaSalvar.nivelPrioridade || dadosParaSalvar.prioridade || 'Média Prioridade');
+    dadosParaSalvar.dataLimite = calcularDataLimite(dadosParaSalvar.nivelPrioridade);
 
     // Suporte a múltiplos arquivos (req.files) e compatibilidade com req.file
     const arquivos = req.files && req.files.length > 0 ? req.files : (req.file ? [req.file] : []);
@@ -109,7 +156,9 @@ export const criarAtendimento = async (req, res) => {
     const populado = await Atendimento.findById(novoAtendimento._id)
       .populate('criadoPor', 'nomeCompleto')
       .populate('atendente', 'nomeCompleto')
-      .populate('comentarios.usuario', 'nomeCompleto');
+      .populate('comentarios.usuario', 'nomeCompleto')
+      .populate('chamadoPai', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade')
+      .populate('subChamados', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade');
 
     // 🔔 Socket.io: Notifica todos os clientes sobre o novo chamado
     emitToAll('chamado:novo', populado);
@@ -173,7 +222,8 @@ export const criarSubChamado = async (req, res) => {
         dadosParaSalvar.atendente = req.usuario.id;
     }
 
-    dadosParaSalvar.dataLimite = calcularDataLimite(dadosParaSalvar.nivelPrioridade || 'Média Prioridade');
+    dadosParaSalvar.nivelPrioridade = normalizarPrioridade(dadosParaSalvar.nivelPrioridade || dadosParaSalvar.prioridade || 'Média Prioridade');
+    dadosParaSalvar.dataLimite = calcularDataLimite(dadosParaSalvar.nivelPrioridade);
     dadosParaSalvar.chamadoPai = paiId;
 
     // Suporte a múltiplos arquivos
@@ -192,7 +242,9 @@ export const criarSubChamado = async (req, res) => {
     const populado = await Atendimento.findById(novoSubChamado._id)
       .populate('criadoPor', 'nomeCompleto')
       .populate('atendente', 'nomeCompleto')
-      .populate('comentarios.usuario', 'nomeCompleto');
+      .populate('comentarios.usuario', 'nomeCompleto')
+      .populate('chamadoPai', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade')
+      .populate('subChamados', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade');
 
     // 🔔 Socket.io: Notifica todos sobre o novo sub-chamado
     emitToAll('chamado:novo', populado);
@@ -323,9 +375,12 @@ export const atualizarAtendimento = async (req, res) => {
       dadosFormatados.atendente = req.usuario.id;
     }
 
-    // Recalcula o SLA apenas se a prioridade foi alterada
+    // Recalcula o SLA se a prioridade foi alterada ou se o chamado não possuía dataLimite
+    const dataBaseSla = atendimentoExistente.dataAtendimento || atendimentoExistente.createdAt || new Date();
     if (dadosFormatados.nivelPrioridade && dadosFormatados.nivelPrioridade !== atendimentoExistente.nivelPrioridade) {
-      dadosFormatados.dataLimite = calcularDataLimite(dadosFormatados.nivelPrioridade);
+      dadosFormatados.dataLimite = calcularDataLimite(dadosFormatados.nivelPrioridade, dataBaseSla);
+    } else if (!atendimentoExistente.dataLimite) {
+      dadosFormatados.dataLimite = calcularDataLimite(atendimentoExistente.nivelPrioridade || 'Média Prioridade', dataBaseSla);
     }
 
     // ✅ CORREÇÃO: Utiliza o $set com os dados formatados limpos
@@ -346,6 +401,7 @@ export const atualizarAtendimento = async (req, res) => {
       .populate('criadoPor', 'nomeCompleto')
       .populate('atendente', 'nomeCompleto')
       .populate('comentarios.usuario', 'nomeCompleto')
+      .populate('chamadoPai', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade')
       .populate('subChamados', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade');
     
     if (!atualizado) return res.status(404).json({ message: "Chamado não encontrado" });
@@ -426,13 +482,14 @@ export const listarAtendimentos = async (req, res) => {
       prioridade, nivelPrioridade,
       cliente, tipoCliente,
       area, categoriaAssunto,
-      origem, atendente, dataInicio, dataFim, numeroProtocolo, prioridadeMinima, apenasHoje 
+      origem, atendente, dataInicio, dataFim, numeroProtocolo, prioridadeMinima, apenasHoje, busca
     } = req.query;
 
     const statusFiltro = status || avanco;
     const prioridadeFiltro = prioridade || nivelPrioridade;
     const clienteFiltro = cliente || tipoCliente;
-    const areaFiltro = area || categoriaAssunto;
+    const areaFiltroRaw = area || categoriaAssunto;
+    const areaFiltro = isValid(areaFiltroRaw) ? normalizarArea(areaFiltroRaw) : areaFiltroRaw;
 
     // ─── 1. Construção dinâmica do filtro ────────────────────────────────────
     let filtroQuery = {};
@@ -442,22 +499,43 @@ export const listarAtendimentos = async (req, res) => {
     if (!isValid(numeroProtocolo)) {
       filtroQuery.chamadoPai = null;
     } else {
-      filtroQuery.numeroProtocolo = numeroProtocolo; // Busca exata
+      filtroQuery.numeroProtocolo = { $regex: new RegExp(`^${escapeRegex(numeroProtocolo.trim())}$`, 'i') };
     }
 
     if (isValid(statusFiltro)) {
-      filtroQuery.avanco = { $regex: new RegExp(`^${escapeRegex(statusFiltro)}$`, 'i') };
+      const sNorm = statusFiltro.trim().toLowerCase() === 'em-andamento' ? 'em andamento' : statusFiltro.trim();
+      filtroQuery.avanco = { $regex: new RegExp(`^${escapeRegex(sNorm)}$`, 'i') };
     }
     
     if (prioridadeMinima === 'true') {
       filtroQuery.nivelPrioridade = { $in: ['Alta Prioridade', 'Urgente', 'Alta'] };
     } else if (isValid(prioridadeFiltro)) {
-      filtroQuery.nivelPrioridade = { $regex: new RegExp(`^${escapeRegex(prioridadeFiltro)}$`, 'i') };
+      const pNorm = normalizarPrioridade(prioridadeFiltro);
+      filtroQuery.nivelPrioridade = { $regex: new RegExp(`^${escapeRegex(pNorm)}$`, 'i') };
     }
 
     if (isValid(clienteFiltro)) {
-      // Busca parcial e case-insensitive protegida contra ReDoS
-      filtroQuery.tipoCliente = { $regex: escapeRegex(clienteFiltro), $options: 'i' };
+      // Busca parcial e case-insensitive em tipoCliente e nomeCliente (protegida contra ReDoS)
+      const regexCliente = { $regex: escapeRegex(clienteFiltro), $options: 'i' };
+      filtroQuery.$and = [...(filtroQuery.$and || []), {
+        $or: [
+          { tipoCliente: regexCliente },
+          { nomeCliente: regexCliente }
+        ]
+      }];
+    }
+
+    if (isValid(busca)) {
+      const regexBusca = { $regex: escapeRegex(busca.trim()), $options: 'i' };
+      filtroQuery.$and = [...(filtroQuery.$and || []), {
+        $or: [
+          { numeroProtocolo: regexBusca },
+          { nomeCliente: regexBusca },
+          { tipoCliente: regexBusca },
+          { assuntoEspecifico: regexBusca },
+          { descricaoDetalhada: regexBusca }
+        ]
+      }];
     }
 
     if (apenasHoje === 'true') {
@@ -466,7 +544,9 @@ export const listarAtendimentos = async (req, res) => {
     }
 
     if (isValid(origem))     filtroQuery.origem           = origem;
-    if (isValid(atendente))  filtroQuery.atendente        = atendente; // ObjectId enviado pelo frontend
+    if (isValid(atendente) && mongoose.Types.ObjectId.isValid(atendente)) {
+      filtroQuery.atendente = atendente;
+    }
 
     // Filtro por área (pode ser sobrescrito pela regra de segurança abaixo)
     if (isValid(areaFiltro)) filtroQuery.categoriaAssunto = areaFiltro;
@@ -475,16 +555,14 @@ export const listarAtendimentos = async (req, res) => {
     if (isValid(dataInicio) || isValid(dataFim)) {
       filtroQuery.dataAtendimento = {};
       if (isValid(dataInicio)) {
-        filtroQuery.dataAtendimento.$gte = new Date(dataInicio);
+        filtroQuery.dataAtendimento.$gte = new Date(`${dataInicio}T00:00:00.000-03:00`);
       }
       if (isValid(dataFim)) {
-        const fim = new Date(dataFim);
-        fim.setHours(23, 59, 59, 999);
-        filtroQuery.dataAtendimento.$lte = fim;
+        filtroQuery.dataAtendimento.$lte = new Date(`${dataFim}T23:59:59.999-03:00`);
       }
     }
 
-    // ─── 2. Regra estrita de segurança (controlo de acesso por área) ─────────
+    // ─── 2. Regra estrita de segurança (controle de acesso por área) ─────────
     if (perfilAcesso !== 'supervisor' && perfilAcesso !== 'atendente') {
       const areaVinculada = await Area.findOne({ usuarioId: id });
 
@@ -494,16 +572,14 @@ export const listarAtendimentos = async (req, res) => {
 
       const restricaoSeguranca = { categoriaAssunto: { $in: areaVinculada.areas } };
 
-      if (isValid(area)) {
-        // Combina o filtro de área pedido com a restrição de segurança via $and,
-        // garantindo que o utilizador nunca vê fora das suas áreas permitidas.
+      if (isValid(areaFiltro)) {
         delete filtroQuery.categoriaAssunto;
         filtroQuery.$and = [
+          ...(filtroQuery.$and || []),
           restricaoSeguranca,
-          { categoriaAssunto: area }
+          { categoriaAssunto: areaFiltro }
         ];
       } else {
-        // Sem filtro de área na query: aplica apenas a restrição de segurança.
         filtroQuery.categoriaAssunto = restricaoSeguranca.categoriaAssunto;
       }
     }
@@ -522,6 +598,7 @@ export const listarAtendimentos = async (req, res) => {
         .populate('criadoPor', 'nomeCompleto email')
         .populate('atendente', 'nomeCompleto')
         .populate('comentarios.usuario', 'nomeCompleto')
+        .populate('chamadoPai', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade')
         .populate('subChamados')
         .sort({ createdAt: -1 })
         .skip(skip)
@@ -616,6 +693,7 @@ export const getChamadosHoje = async (req, res) => {
       .populate('criadoPor', 'nomeCompleto email')
       .populate('atendente', 'nomeCompleto')
       .populate('comentarios.usuario', 'nomeCompleto')
+      .populate('chamadoPai', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade')
       .populate('subChamados')
       .sort({ createdAt: -1 });
 
@@ -642,6 +720,7 @@ export const getChamadosHoje = async (req, res) => {
       }
       
       if (obj.anexo) obj.anexo = limparCaminhoAnexo(obj.anexo);
+      if (obj.anexos) obj.anexos = obj.anexos.map(limparCaminhoAnexo);
       if (obj.comentarios) {
         obj.comentarios = obj.comentarios.map(c => {
           if (c.anexo) c.anexo = limparCaminhoAnexo(c.anexo);
@@ -665,6 +744,7 @@ export const buscarAtendimento = async (req, res) => {
       .populate('criadoPor', 'nomeCompleto')
       .populate('atendente', 'nomeCompleto')
       .populate('comentarios.usuario', 'nomeCompleto')
+      .populate('chamadoPai', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade')
       .populate('subChamados', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade');
     if (!atendimento) return res.status(404).json({ message: "Não encontrado" });
 
@@ -729,6 +809,9 @@ export const deletarAtendimento = async (req, res) => {
 
     // 3. Deleta o chamado principal
     await Atendimento.findByIdAndDelete(id);
+
+    // 🔔 Socket.io: Notifica todos os clientes que o chamado foi excluído
+    emitToAll('chamado:deletado', { id, subChamados: chamado.subChamados || [] });
     
     res.json({ message: "Chamado deletado com sucesso" });
   } catch (error) {
@@ -769,14 +852,39 @@ export const adicionarComentario = async (req, res) => {
     )
       .populate('criadoPor', 'nomeCompleto')
       .populate('atendente', 'nomeCompleto')
-      .populate('comentarios.usuario', 'nomeCompleto');
+      .populate('comentarios.usuario', 'nomeCompleto')
+      .populate('chamadoPai', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade')
+      .populate('subChamados', 'numeroProtocolo assuntoEspecifico avanco nivelPrioridade');
 
     if (!atendimentoAtualizado) {
       return res.status(404).json({ message: "Chamado não encontrado" });
     }
 
-    // 🔔 Socket.io: Notifica atualização em tempo real
-    emitToAll('chamado:atualizado', atendimentoAtualizado);
+    // Normaliza anexos nos comentários
+    const atdObj = atendimentoAtualizado.toObject();
+    if (atdObj.anexo) atdObj.anexo = limparCaminhoAnexo(atdObj.anexo);
+    if (atdObj.anexos) atdObj.anexos = atdObj.anexos.map(limparCaminhoAnexo);
+    if (Array.isArray(atdObj.comentarios)) {
+      atdObj.comentarios = atdObj.comentarios.map(c => {
+        if (c.anexo) c.anexo = limparCaminhoAnexo(c.anexo);
+        return c;
+      });
+    }
+
+    // 🔔 Socket.io: Não vaza comentários privados no broadcast público
+    if (novoComentario.isPrivado) {
+      const publico = { ...atdObj, comentarios: atdObj.comentarios.filter(c => !c.isPrivado) };
+      emitToAll('chamado:atualizado', publico);
+      // Envia versão completa apenas para o atendente responsável e supervisores
+      const atdRespId = atdObj.atendente ? (atdObj.atendente._id || atdObj.atendente).toString() : null;
+      if (atdRespId) emitToRoom(`user:${atdRespId}`, 'chamado:atualizado', atdObj);
+      const supervisores = await Usuario.find({ perfilAcesso: 'supervisor' }).select('_id');
+      for (const sup of supervisores) {
+        emitToRoom(`user:${sup._id}`, 'chamado:atualizado', atdObj);
+      }
+    } else {
+      emitToAll('chamado:atualizado', atdObj);
+    }
 
     // Identifica o autor do comentário
     let nomeAutor = 'Colega de equipe';
@@ -816,7 +924,9 @@ export const adicionarComentario = async (req, res) => {
       emitToRoom(`user:${criadorId}`, 'notificacao:nova', notifComentario);
     }
 
-    res.status(201).json(atendimentoAtualizado);
+    // Respeita privacidade para quem está recebendo a resposta
+    atdObj.comentarios = filtrarComentariosPrivados(atdObj, req.usuario);
+    res.status(201).json(atdObj);
   } catch (error) {
     res.status(500).json({ message: "Erro ao adicionar comentário", error });
   }
@@ -824,28 +934,94 @@ export const adicionarComentario = async (req, res) => {
 
 export const obterEstatisticas = async (req, res) => {
   try {
-    const estatisticasStatus = await Atendimento.aggregate([
-      {
-        $group: {
-          _id: "$avanco",
-          total: { $sum: 1 }
-        }
-      }
+    const matchFiltro = { chamadoPai: null };
+    if (req.usuario?.perfilAcesso !== 'supervisor' && req.usuario?.perfilAcesso !== 'atendente') {
+      const areaVinculada = await Area.findOne({ usuarioId: req.usuario.id });
+      const areasPermitidas = areaVinculada?.areas || [];
+      matchFiltro.categoriaAssunto = { $in: areasPermitidas };
+    }
+
+    const [estatisticasStatus, estatisticasArea, estatisticasPrioridade, estatisticasAtendentes] = await Promise.all([
+      Atendimento.aggregate([
+        { $match: matchFiltro },
+        { $group: { _id: "$avanco", total: { $sum: 1 } } }
+      ]),
+      Atendimento.aggregate([
+        { $match: matchFiltro },
+        { $group: { _id: "$categoriaAssunto", total: { $sum: 1 } } }
+      ]),
+      Atendimento.aggregate([
+        { $match: matchFiltro },
+        { $group: { _id: "$nivelPrioridade", total: { $sum: 1 } } }
+      ]),
+      Atendimento.aggregate([
+        { $match: matchFiltro },
+        {
+          $group: {
+            _id: "$atendente",
+            total: { $sum: 1 },
+            abertos: { $sum: { $cond: [{ $eq: ["$avanco", "aberto"] }, 1, 0] } },
+            emAndamento: { $sum: { $cond: [{ $eq: ["$avanco", "em andamento"] }, 1, 0] } },
+            concluidos: { $sum: { $cond: [{ $in: ["$avanco", ["concluido", "encerrado"]] }, 1, 0] } },
+            atrasados: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $not: { $in: ["$avanco", ["concluido", "encerrado"]] } },
+                      { $ne: ["$dataLimite", null] },
+                      { $lt: ["$dataLimite", new Date()] }
+                    ]
+                  },
+                  1,
+                  0
+                ]
+              }
+            }
+          }
+        },
+        {
+          $lookup: {
+            from: "usuarios",
+            localField: "_id",
+            foreignField: "_id",
+            as: "usuarioInfo"
+          }
+        },
+        {
+          $project: {
+            _id: 1,
+            nome: { $ifNull: [{ $arrayElemAt: ["$usuarioInfo.nomeCompleto", 0] }, "Não atribuído"] },
+            foto: { $ifNull: [{ $arrayElemAt: ["$usuarioInfo.fotoPerfil", 0] }, ""] },
+            total: 1,
+            abertos: 1,
+            emAndamento: 1,
+            concluidos: 1,
+            atrasados: 1
+          }
+        },
+        { $sort: { total: -1 } }
+      ])
     ]);
 
-    const estatisticasArea = await Atendimento.aggregate([
-      {
-        $group: {
-          _id: "$categoriaAssunto",
-          total: { $sum: 1 }
-        }
-      }
+    const { startOfDay, endOfDay } = obterLimitesDiaTimezone('America/Sao_Paulo');
+    const [atrasados, venceHoje] = await Promise.all([
+      Atendimento.countDocuments({
+        ...matchFiltro,
+        avanco: { $nin: ['concluido', 'encerrado'] },
+        dataLimite: { $lt: new Date() }
+      }),
+      Atendimento.countDocuments({
+        ...matchFiltro,
+        avanco: { $nin: ['concluido', 'encerrado'] },
+        dataLimite: { $gte: startOfDay, $lte: endOfDay }
+      })
     ]);
 
     const porStatus = estatisticasStatus.map(s => ({ status: s._id, total: s.total }));
     const porArea = estatisticasArea.map(a => ({ area: a._id, total: a.total }));
+    const porPrioridade = estatisticasPrioridade.map(p => ({ prioridade: p._id, total: p.total }));
 
-    // Formato de dicionário chave-valor compatível com o dashboard
     const chamadosPorStatus = {};
     for (const s of porStatus) {
       if (s.status) chamadosPorStatus[s.status] = s.total;
@@ -856,11 +1032,21 @@ export const obterEstatisticas = async (req, res) => {
       if (a.area) chamadosPorArea[a.area] = a.total;
     }
 
+    const chamadosPorPrioridade = {};
+    for (const p of porPrioridade) {
+      if (p.prioridade) chamadosPorPrioridade[p.prioridade] = p.total;
+    }
+
     res.json({
       porStatus,
       porArea,
+      porPrioridade,
       chamadosPorStatus,
-      chamadosPorArea
+      chamadosPorArea,
+      chamadosPorPrioridade,
+      atrasados,
+      venceHoje,
+      desempenhoAtendentes: estatisticasAtendentes
     });
 
   } catch (error) {

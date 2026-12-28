@@ -18,9 +18,14 @@ const MensagemChatSchema = new mongoose.Schema({
     ref: "Usuario",
     default: null
   },
+  grupo: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "GrupoChat",
+    default: null
+  },
   tipoCanal: {
     type: String,
-    enum: ["direto", "geral"],
+    enum: ["direto", "geral", "grupo"],
     default: "direto"
   },
   texto: {

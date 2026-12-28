@@ -9,6 +9,7 @@ import {
   login,
   logout,
   atualizarPerfil,
+  redefinirSenhaUsuario,
   uploadFotoPerfil,
 } from "../controllers/usuarioController.js";
 import { autenticar, apenasSupervisor } from "../middleware/authMiddleware.js";
@@ -193,6 +194,7 @@ router.put("/perfil", autenticar, upload.single("foto"), atualizarPerfil);
  *       200:
  *         description: Foto de perfil atualizada com sucesso
  */
+router.put("/:id/redefinir-senha", autenticar, apenasSupervisor, redefinirSenhaUsuario);
 router.put("/:id/foto", autenticar, upload.single("foto"), uploadFotoPerfil);
 
 /**
